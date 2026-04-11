@@ -1,0 +1,123 @@
+# OAuth 2.1 Server - Production Docker Compose
+# Extended configuration for production deployment with additional hardening
+
+services:
+  oauth-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: oauth21-server-prod
+    restart: always
+
+    ports:
+      - "127.0.0.1:8000:8000"  # Bind to localhost only - use reverse proxy
+
+    environment:
+      - DATABASE_URL=sqlite:////app/data/oauth.db
+      - JWT_ALGORITHM=RS256
+      - JWT_PRIVATE_KEY_PATH=/app/keys/private.pem
+      - JWT_PUBLIC_KEY_PATH=/app/keys/public.pem
+      - ACCESS_TOKEN_EXPIRE_MINUTES=15
+      - REFRESH_TOKEN_EXPIRE_DAYS=7
+      - AUTHORIZATION_CODE_EXPIRE_MINUTES=10
+      - DEBUG=false
+
+    # Use Docker secrets for sensitive values
+    secrets:
+      - oauth_secret_key
+      - jwt_private_key
+      - jwt_public_key
+
+    # Override environment with secrets
+    env_file:
+      - .env.prod
+
+    volumes:
+      - oauth-data-prod:/app/data
+
+    # Enhanced security hardening
+    security_opt:
+      - no-new-privileges:true
+      # AppArmor profile (if available)
+      # - apparmor:docker-oauth21
+
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+
+    # Stricter resource limits for production
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 256M
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+        window: 120s
+
+    read_only: true
+
+    tmpfs:
+      - /tmp:size=64M,mode=1777,noexec,nosuid
+      - /home/appuser/.cache:size=32M,mode=755,noexec,nosuid
+
+    # User namespace remapping (requires Docker daemon config)
+    # userns_mode: "host"
+
+    # Prevent container from gaining new privileges
+    privileged: false
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+        labels: "service,environment"
+        env: "ISSUER"
+
+    networks:
+      - oauth-network-prod
+
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.oauth.rule=Host(`oauth.example.com`)"
+      - "traefik.http.routers.oauth.tls=true"
+      - "traefik.http.routers.oauth.tls.certresolver=letsencrypt"
+
+# Docker secrets (create with: docker secret create <name> <file>)
+secrets:
+  oauth_secret_key:
+    external: true
+  jwt_private_key:
+    external: true
+  jwt_public_key:
+    external: true
+
+volumes:
+  oauth-data-prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /var/lib/oauth21/data
+
+networks:
+  oauth-network-prod:
+    driver: bridge
+    internal: false
+    ipam:
+      config:
+        - subnet: 172.29.0.0/16
