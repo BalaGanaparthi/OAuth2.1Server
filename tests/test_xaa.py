@@ -1,14 +1,12 @@
 """Tests for XAA (Cross App Access) functionality."""
 
 import json
-from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from datetime import datetime, timezone, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
 
-from app.models.allowed_domain import AllowedDomain
+from app.storage import AllowedDomain, get_storage
 from app.services import jwks_service, xaa_service
 
 
@@ -35,15 +33,13 @@ class TestAllowedDomainManagement:
         assert data["require_sub"] is True
         assert data["require_email"] is False
 
-    def test_create_allowed_domain_duplicate(self, client: TestClient, db: Session):
+    def test_create_allowed_domain_duplicate(self, client: TestClient, storage):
         """Test creating a duplicate domain fails."""
         # Create first domain
-        domain = AllowedDomain(
+        storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Example Auth",
         )
-        db.add(domain)
-        db.commit()
 
         # Try to create duplicate
         response = client.post(
@@ -56,16 +52,14 @@ class TestAllowedDomainManagement:
         assert response.status_code == 400
         assert "already registered" in response.json()["detail"]
 
-    def test_list_allowed_domains(self, client: TestClient, db: Session):
+    def test_list_allowed_domains(self, client: TestClient, storage):
         """Test listing allowed domains."""
         # Create test domains
         for i in range(3):
-            domain = AllowedDomain(
+            storage.create_allowed_domain(
                 domain=f"https://auth{i}.example.com",
                 name=f"Auth Provider {i}",
             )
-            db.add(domain)
-        db.commit()
 
         response = client.get("/xaa/domains")
         assert response.status_code == 200
@@ -73,15 +67,13 @@ class TestAllowedDomainManagement:
         data = response.json()
         assert len(data) >= 3
 
-    def test_get_allowed_domain(self, client: TestClient, db: Session):
+    def test_get_allowed_domain(self, client: TestClient, storage):
         """Test getting a specific domain."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Example Auth",
             description="Test provider",
         )
-        db.add(domain)
-        db.commit()
 
         response = client.get(f"/xaa/domains/{domain.id}")
         assert response.status_code == 200
@@ -92,14 +84,12 @@ class TestAllowedDomainManagement:
         assert "effective_jwks_uri" in data
         assert "jwks_status" in data
 
-    def test_update_allowed_domain(self, client: TestClient, db: Session):
+    def test_update_allowed_domain(self, client: TestClient, storage):
         """Test updating an allowed domain."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Old Name",
         )
-        db.add(domain)
-        db.commit()
 
         response = client.patch(
             f"/xaa/domains/{domain.id}",
@@ -111,14 +101,12 @@ class TestAllowedDomainManagement:
         assert data["name"] == "New Name"
         assert data["require_email"] is True
 
-    def test_delete_allowed_domain(self, client: TestClient, db: Session):
+    def test_delete_allowed_domain(self, client: TestClient, storage):
         """Test deleting an allowed domain."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="To Delete",
         )
-        db.add(domain)
-        db.commit()
         domain_id = domain.id
 
         response = client.delete(f"/xaa/domains/{domain_id}")
@@ -132,26 +120,26 @@ class TestAllowedDomainManagement:
 class TestAllowedDomainModel:
     """Tests for AllowedDomain model methods."""
 
-    def test_get_jwks_uri_default(self, db: Session):
+    def test_get_jwks_uri_default(self, storage):
         """Test default JWKS URI generation."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
         )
         assert domain.get_jwks_uri() == "https://auth.example.com/.well-known/jwks.json"
 
-    def test_get_jwks_uri_custom(self, db: Session):
+    def test_get_jwks_uri_custom(self, storage):
         """Test custom JWKS URI."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
             jwks_uri="https://auth.example.com/custom/jwks",
         )
         assert domain.get_jwks_uri() == "https://auth.example.com/custom/jwks"
 
-    def test_get_allowed_audiences(self, db: Session):
+    def test_get_allowed_audiences(self, storage):
         """Test parsing allowed audiences."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
             allowed_audiences="aud1, aud2, aud3",
@@ -159,9 +147,9 @@ class TestAllowedDomainModel:
         audiences = domain.get_allowed_audiences()
         assert audiences == ["aud1", "aud2", "aud3"]
 
-    def test_is_audience_allowed(self, db: Session):
+    def test_is_audience_allowed(self, storage):
         """Test audience validation."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
             allowed_audiences="aud1, aud2",
@@ -170,9 +158,9 @@ class TestAllowedDomainModel:
         assert domain.is_audience_allowed("aud3") is False
         assert domain.is_audience_allowed(["aud1", "aud3"]) is True
 
-    def test_is_audience_allowed_no_restriction(self, db: Session):
+    def test_is_audience_allowed_no_restriction(self, storage):
         """Test that empty allowed_audiences allows any audience."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
         )
@@ -182,28 +170,30 @@ class TestAllowedDomainModel:
 class TestJWKSService:
     """Tests for JWKS service functions."""
 
-    def test_get_cached_jwks_expired(self, db: Session):
+    def test_get_cached_jwks_expired(self, storage):
         """Test that expired cache returns None."""
-        from datetime import timedelta
-
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
-            cached_jwks='{"keys": []}',
-            jwks_cached_at=datetime.now(timezone.utc) - timedelta(hours=2),
         )
+        # Manually set expired cache
+        domain.cached_jwks = '{"keys": []}'
+        domain.jwks_cached_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        storage.update_allowed_domain(domain)
 
         result = jwks_service.get_cached_jwks(domain)
         assert result is None
 
-    def test_get_cached_jwks_valid(self, db: Session):
+    def test_get_cached_jwks_valid(self, storage):
         """Test that valid cache returns JWKS."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
-            cached_jwks='{"keys": [{"kid": "key1"}]}',
-            jwks_cached_at=datetime.now(timezone.utc),
         )
+        # Manually set valid cache
+        domain.cached_jwks = '{"keys": [{"kid": "key1"}]}'
+        domain.jwks_cached_at = datetime.now(timezone.utc)
+        storage.update_allowed_domain(domain)
 
         result = jwks_service.get_cached_jwks(domain)
         assert result is not None
@@ -245,27 +235,24 @@ class TestXAAService:
         issuer = xaa_service.extract_issuer_from_token(token)
         assert issuer == "https://auth.example.com"
 
-    def test_get_allowed_domain_by_issuer(self, db: Session):
+    def test_get_allowed_domain_by_issuer(self, storage):
         """Test finding allowed domain by issuer."""
-        domain = AllowedDomain(
+        domain = storage.create_allowed_domain(
             domain="https://auth.example.com",
             name="Test",
-            is_active=True,
         )
-        db.add(domain)
-        db.commit()
 
         # Test exact match
-        result = xaa_service.get_allowed_domain_by_issuer(db, "https://auth.example.com")
+        result = xaa_service.get_allowed_domain_by_issuer("https://auth.example.com")
         assert result is not None
         assert result.id == domain.id
 
         # Test with trailing slash
-        result = xaa_service.get_allowed_domain_by_issuer(db, "https://auth.example.com/")
+        result = xaa_service.get_allowed_domain_by_issuer("https://auth.example.com/")
         assert result is not None
 
         # Test non-existent
-        result = xaa_service.get_allowed_domain_by_issuer(db, "https://other.example.com")
+        result = xaa_service.get_allowed_domain_by_issuer("https://other.example.com")
         assert result is None
 
 
@@ -304,9 +291,7 @@ class TestXAATokenExchange:
         data = response.json()
         assert data["error"] == "invalid_client"
 
-    def test_token_exchange_unknown_issuer(
-        self, client: TestClient, test_client_app, db: Session
-    ):
+    def test_token_exchange_unknown_issuer(self, client: TestClient, test_client_app):
         """Test that token from unknown issuer is rejected."""
         from jose import jwt
 

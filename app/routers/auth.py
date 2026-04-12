@@ -1,14 +1,12 @@
 """Authentication router for user login/logout."""
 
-from typing import Annotated, Optional
+from typing import Optional
 
-from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Cookie, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.orm import Session
 
-from app.database import get_db
-from app.models.user import User
+from app.storage import User
 from app.schemas.user import UserCreate, UserResponse
 from app.services import user_service
 from app.utils.security import generate_csrf_token, get_expiry_time
@@ -22,8 +20,7 @@ CSRF_COOKIE = "csrf_token"
 
 
 def get_current_user(
-    db: Session = Depends(get_db),
-    session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE),
+    session: Optional[str] = None,
 ) -> Optional[User]:
     """Get the current logged-in user from session cookie."""
     if not session:
@@ -37,13 +34,10 @@ def get_current_user(
 
         user_id = int(parts[0])
         # Note: In production, use proper signed cookies or JWT sessions
-        user = user_service.get_user_by_id(db, user_id)
+        user = user_service.get_user_by_id(user_id)
         return user if user and user.is_active else None
     except (ValueError, IndexError):
         return None
-
-
-CurrentUser = Annotated[Optional[User], Depends(get_current_user)]
 
 
 @router.get("/login", response_class=HTMLResponse)
@@ -76,7 +70,6 @@ async def login(
     next: str = Form(default="/"),
     csrf_token: str = Form(...),
     stored_csrf: Optional[str] = Cookie(default=None, alias=CSRF_COOKIE),
-    db: Session = Depends(get_db),
 ):
     """Process login form submission."""
     # Verify CSRF token
@@ -84,7 +77,7 @@ async def login(
         raise HTTPException(status_code=403, detail="Invalid CSRF token")
 
     # Authenticate user
-    user = user_service.authenticate_user(db, username, password)
+    user = user_service.authenticate_user(username, password)
     if not user:
         return RedirectResponse(
             f"/auth/login?error=Invalid+credentials&next={next}",
@@ -117,28 +110,26 @@ async def logout(next: str = "/"):
 
 
 @router.post("/register", response_model=UserResponse)
-async def register(
-    user_data: UserCreate,
-    db: Session = Depends(get_db),
-):
+async def register(user_data: UserCreate):
     """Register a new user (API endpoint)."""
     # Check if username exists
-    if user_service.get_user_by_username(db, user_data.username):
+    if user_service.get_user_by_username(user_data.username):
         raise HTTPException(status_code=400, detail="Username already registered")
 
     # Check if email exists
-    if user_service.get_user_by_email(db, user_data.email):
+    if user_service.get_user_by_email(user_data.email):
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    user = user_service.create_user(db, user_data)
+    user = user_service.create_user(user_data)
     return user
 
 
 @router.get("/me", response_model=UserResponse)
 async def get_me(
-    current_user: CurrentUser,
+    session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE),
 ):
     """Get the current logged-in user."""
+    current_user = get_current_user(session)
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return current_user

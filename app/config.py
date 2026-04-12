@@ -1,7 +1,6 @@
 """Application configuration using pydantic-settings."""
 
 import base64
-import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -17,9 +16,6 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
     )
-
-    # Database
-    database_url: str = "sqlite:///./oauth.db"
 
     # Security
     secret_key: str = "change-this-to-a-secure-random-string-in-production"

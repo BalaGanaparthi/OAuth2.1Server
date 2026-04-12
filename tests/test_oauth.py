@@ -2,9 +2,8 @@
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
 
-from app.models import Client, User
+from app.storage import Client, User
 from app.utils.pkce import generate_code_challenge, generate_code_verifier
 
 

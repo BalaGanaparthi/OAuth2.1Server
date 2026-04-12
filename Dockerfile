@@ -36,7 +36,7 @@ FROM python:3.12-slim-bookworm AS runtime
 LABEL org.opencontainers.image.title="OAuth 2.1 Server" \
       org.opencontainers.image.description="Production-ready OAuth 2.1 Authorization Server" \
       org.opencontainers.image.vendor="OAuth2.1 Server" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.3.0" \
       org.opencontainers.image.licenses="MIT"
 
 # Security: Run as non-root user
@@ -82,26 +82,20 @@ RUN pip install --no-cache-dir --no-index --find-links=/wheels /wheels/* \
     && rm -rf /wheels
 
 # Create necessary directories with proper permissions
-RUN mkdir -p ${APP_HOME}/keys ${APP_HOME}/data \
+RUN mkdir -p ${APP_HOME}/keys \
     && chown -R ${APP_USER}:${APP_USER} ${APP_HOME}
 
 # Copy application code
 COPY --chown=${APP_USER}:${APP_USER} app/ ${APP_HOME}/app/
-COPY --chown=${APP_USER}:${APP_USER} alembic/ ${APP_HOME}/alembic/
-COPY --chown=${APP_USER}:${APP_USER} alembic.ini ${APP_HOME}/
 
 # Copy entrypoint script
 COPY --chown=${APP_USER}:${APP_USER} scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Security: Set restrictive file permissions
 RUN chmod -R 550 ${APP_HOME}/app \
-    && chmod -R 550 ${APP_HOME}/alembic \
-    && chmod 440 ${APP_HOME}/alembic.ini \
     && chmod 550 /usr/local/bin/docker-entrypoint.sh \
     # Keys directory needs write access for key generation
-    && chmod 750 ${APP_HOME}/keys \
-    # Data directory for SQLite database
-    && chmod 750 ${APP_HOME}/data
+    && chmod 750 ${APP_HOME}/keys
 
 # Switch to non-root user
 USER ${APP_USER}

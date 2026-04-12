@@ -3,11 +3,7 @@
 import logging
 from typing import Any, Optional
 
-from sqlalchemy.orm import Session
-
-from app.models.allowed_domain import AllowedDomain
-from app.models.client import Client
-from app.models.user import User
+from app.storage import AllowedDomain, Client, User, get_storage
 from app.schemas.oauth import TokenResponse
 from app.services import jwks_service, token_service
 from app.services.jwks_service import JWKSError, TokenValidationError
@@ -29,55 +25,35 @@ class XAAError(Exception):
 # Domain Management
 
 
-def get_allowed_domain_by_issuer(db: Session, issuer: str) -> Optional[AllowedDomain]:
+def get_allowed_domain_by_issuer(issuer: str) -> Optional[AllowedDomain]:
     """
     Get an allowed domain by its issuer URL.
 
     Args:
-        db: Database session
         issuer: The issuer URL to search for
 
     Returns:
         The matching AllowedDomain or None
     """
-    # Normalize issuer (remove trailing slash)
-    normalized_issuer = issuer.rstrip("/")
-
-    # Try exact match first
-    domain = db.query(AllowedDomain).filter(
-        AllowedDomain.domain == normalized_issuer,
-        AllowedDomain.is_active == True,
-    ).first()
-
-    if domain:
-        return domain
-
-    # Try with trailing slash
-    domain = db.query(AllowedDomain).filter(
-        AllowedDomain.domain == f"{normalized_issuer}/",
-        AllowedDomain.is_active == True,
-    ).first()
-
-    return domain
+    storage = get_storage()
+    return storage.get_allowed_domain_by_issuer(issuer)
 
 
-def get_allowed_domain_by_id(db: Session, domain_id: int) -> Optional[AllowedDomain]:
+def get_allowed_domain_by_id(domain_id: int) -> Optional[AllowedDomain]:
     """Get an allowed domain by its ID."""
-    return db.query(AllowedDomain).filter(AllowedDomain.id == domain_id).first()
+    storage = get_storage()
+    return storage.get_allowed_domain_by_id(domain_id)
 
 
 def list_allowed_domains(
-    db: Session, skip: int = 0, limit: int = 100, active_only: bool = True
+    skip: int = 0, limit: int = 100, active_only: bool = True
 ) -> list[AllowedDomain]:
     """List allowed domains with pagination."""
-    query = db.query(AllowedDomain)
-    if active_only:
-        query = query.filter(AllowedDomain.is_active == True)
-    return query.offset(skip).limit(limit).all()
+    storage = get_storage()
+    return storage.list_allowed_domains(skip=skip, limit=limit, active_only=active_only)
 
 
 def create_allowed_domain(
-    db: Session,
     domain: str,
     name: str,
     description: Optional[str] = None,
@@ -91,7 +67,6 @@ def create_allowed_domain(
     Create a new allowed domain.
 
     Args:
-        db: Database session
         domain: The domain URL (issuer)
         name: Display name for the domain
         description: Optional description
@@ -104,8 +79,9 @@ def create_allowed_domain(
     Returns:
         The created AllowedDomain
     """
-    allowed_domain = AllowedDomain(
-        domain=domain.rstrip("/"),
+    storage = get_storage()
+    return storage.create_allowed_domain(
+        domain=domain,
         name=name,
         description=description,
         jwks_uri=jwks_uri,
@@ -114,28 +90,21 @@ def create_allowed_domain(
         require_email=require_email,
         max_token_age_seconds=max_token_age_seconds,
     )
-    db.add(allowed_domain)
-    db.commit()
-    db.refresh(allowed_domain)
-    return allowed_domain
 
 
-def update_allowed_domain(
-    db: Session, domain: AllowedDomain, **kwargs
-) -> AllowedDomain:
+def update_allowed_domain(domain: AllowedDomain, **kwargs) -> AllowedDomain:
     """Update an allowed domain."""
+    storage = get_storage()
     for key, value in kwargs.items():
         if hasattr(domain, key) and value is not None:
             setattr(domain, key, value)
-    db.commit()
-    db.refresh(domain)
-    return domain
+    return storage.update_allowed_domain(domain)
 
 
-def delete_allowed_domain(db: Session, domain: AllowedDomain) -> None:
+def delete_allowed_domain(domain: AllowedDomain) -> None:
     """Delete an allowed domain."""
-    db.delete(domain)
-    db.commit()
+    storage = get_storage()
+    storage.delete_allowed_domain(domain.id)
 
 
 # Token Exchange
@@ -162,7 +131,6 @@ def extract_issuer_from_token(token: str) -> Optional[str]:
 
 
 def validate_id_jag_token(
-    db: Session,
     token: str,
     expected_audience: Optional[str] = None,
 ) -> tuple[dict[str, Any], AllowedDomain]:
@@ -170,7 +138,6 @@ def validate_id_jag_token(
     Validate an ID-JAG token from an allowed domain.
 
     Args:
-        db: Database session
         token: The ID-JAG token to validate
         expected_audience: Optional expected audience
 
@@ -189,7 +156,7 @@ def validate_id_jag_token(
         )
 
     # Find the allowed domain
-    domain = get_allowed_domain_by_issuer(db, issuer)
+    domain = get_allowed_domain_by_issuer(issuer)
     if not domain:
         raise XAAError(
             "invalid_token",
@@ -200,7 +167,7 @@ def validate_id_jag_token(
 
     # Fetch JWKS for the domain
     try:
-        jwks = jwks_service.get_jwks_for_domain_sync(db, domain)
+        jwks = jwks_service.get_jwks_for_domain_sync(domain)
     except JWKSError as e:
         logger.error(f"Failed to fetch JWKS for domain {domain.domain}: {e}")
         raise XAAError(
@@ -220,7 +187,6 @@ def validate_id_jag_token(
 
 
 def get_or_create_federated_user(
-    db: Session,
     payload: dict[str, Any],
     domain: AllowedDomain,
 ) -> tuple[User, dict[str, Any]]:
@@ -233,7 +199,6 @@ def get_or_create_federated_user(
     - scope: Requested scopes (string)
 
     Args:
-        db: Database session
         payload: The decoded ID-JAG token payload
         domain: The allowed domain the token came from
 
@@ -242,6 +207,8 @@ def get_or_create_federated_user(
     """
     from app.services import user_service
     from app.utils.security import generate_client_secret, hash_password
+
+    storage = get_storage()
 
     # Extract user identifier from token
     sub = payload.get("sub")
@@ -261,7 +228,7 @@ def get_or_create_federated_user(
     federated_username = f"xaa:{domain.id}:{sub}"
 
     # Check if user already exists
-    user = user_service.get_user_by_username(db, federated_username)
+    user = user_service.get_user_by_username(federated_username)
     if user:
         return user, metadata
 
@@ -272,22 +239,17 @@ def get_or_create_federated_user(
     # Generate a random password (federated users don't use passwords)
     random_password = generate_client_secret()
 
-    user = User(
+    user = storage.create_user(
         username=federated_username,
         email=user_email,
         hashed_password=hash_password(random_password),
-        is_active=True,
     )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
 
     logger.info(f"Created federated user: {federated_username} from domain {domain.name}")
     return user, metadata
 
 
 def exchange_id_jag_token(
-    db: Session,
     id_jag_token: str,
     client: Client,
     scope: Optional[str] = None,
@@ -306,7 +268,6 @@ def exchange_id_jag_token(
     - scope: Requested scopes (string, e.g., "mcp:read")
 
     Args:
-        db: Database session
         id_jag_token: The ID-JAG token to exchange
         client: The OAuth client making the request
         scope: Optional requested scope (overrides ID-JAG scope if provided)
@@ -316,12 +277,12 @@ def exchange_id_jag_token(
     """
     # Validate the ID-JAG token
     try:
-        payload, domain = validate_id_jag_token(db, id_jag_token)
+        payload, domain = validate_id_jag_token(id_jag_token)
     except XAAError as e:
         return None, f"{e.error}: {e.description}"
 
     # Get or create the federated user
-    user, metadata = get_or_create_federated_user(db, payload, domain)
+    user, metadata = get_or_create_federated_user(payload, domain)
 
     # Determine scopes - use requested scope or fall back to ID-JAG scope
     if scope:
@@ -340,7 +301,6 @@ def exchange_id_jag_token(
     # Create XAA access token with proper claim mapping
     # Maps: client_id → cid, sub → uid, aud → XAA_AUDIENCE from config
     jwt_token, access_token = token_service.create_xaa_access_token(
-        db=db,
         client=client,
         scopes=scopes,
         user=user,
@@ -349,7 +309,7 @@ def exchange_id_jag_token(
 
     # Create refresh token
     refresh_token = token_service.create_refresh_token(
-        db, client, user, scopes, access_token
+        client, user, scopes, access_token
     )
 
     logger.info(

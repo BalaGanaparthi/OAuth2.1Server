@@ -61,7 +61,7 @@ generate_keys() {
 
 # Validate required environment variables
 validate_env() {
-    local required_vars=("DATABASE_URL" "SECRET_KEY")
+    local required_vars=("SECRET_KEY")
     local missing=()
 
     for var in "${required_vars[@]}"; do
@@ -76,43 +76,19 @@ validate_env() {
     fi
 
     # Warn about default secret key
-    if [ "$SECRET_KEY" = "change-this-in-production" ]; then
+    if [ "$SECRET_KEY" = "change-this-in-production" ] || [ "$SECRET_KEY" = "change-this-to-a-secure-random-string-in-production" ]; then
         log_warn "Using default SECRET_KEY - change this in production!"
     fi
-}
-
-# Initialize database
-init_database() {
-    log_info "Initializing database..."
-
-    # The database will be created automatically by SQLAlchemy on first run
-    # Run Alembic migrations if available
-    if [ -f "alembic.ini" ]; then
-        log_info "Running database migrations..."
-        python -m alembic upgrade head 2>/dev/null || log_warn "No migrations to run"
-    fi
-}
-
-# Wait for dependencies (if any)
-wait_for_deps() {
-    # Add any dependency checks here (e.g., external database)
-    # Example for PostgreSQL:
-    # while ! pg_isready -h $DB_HOST -p $DB_PORT -q; do
-    #     log_info "Waiting for database..."
-    #     sleep 2
-    # done
-    true
 }
 
 # Main entrypoint
 main() {
     log_info "Starting OAuth 2.1 Server initialization..."
+    log_info "Using in-memory storage (tokens expire after 15 minutes)"
 
     # Run initialization steps
     validate_env
-    wait_for_deps
     generate_keys
-    init_database
 
     log_info "Initialization complete, starting server..."
 

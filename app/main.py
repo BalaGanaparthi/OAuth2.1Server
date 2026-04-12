@@ -4,11 +4,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app.config import get_settings
-from app.database import create_tables
+from app.storage import get_storage
 from app.routers import auth, clients, oauth, xaa
 
 settings = get_settings()
@@ -17,8 +16,8 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan events."""
-    # Startup: Create database tables
-    create_tables()
+    # Startup: Initialize storage (creates global instance)
+    get_storage()
     yield
     # Shutdown: cleanup if needed
 
@@ -51,8 +50,12 @@ This server implements OAuth 2.1 security requirements:
 - No resource owner password credentials grant
 - Refresh token rotation
 - Bearer tokens in Authorization header only
+
+## In-Memory Storage
+This server uses in-memory storage with automatic TTL cleanup.
+Tokens expire after 15 minutes by default.
     """,
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -82,7 +85,7 @@ async def root(request: Request):
 @app.get("/health")
 async def health_check():
     """Health check endpoint."""
-    return {"status": "healthy", "version": "0.1.0"}
+    return {"status": "healthy", "version": "0.3.0"}
 
 
 # Exception handlers

@@ -3,10 +3,8 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Form, HTTPException
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Form, HTTPException
 
-from app.database import get_db
 from app.schemas.oauth import TokenErrorResponse, TokenResponse
 from app.schemas.xaa import (
     AllowedDomainCreate,
@@ -29,10 +27,7 @@ router = APIRouter(tags=["xaa"])
 
 
 @router.post("/xaa/domains", response_model=AllowedDomainResponse, status_code=201)
-async def create_allowed_domain(
-    domain_data: AllowedDomainCreate,
-    db: Session = Depends(get_db),
-):
+async def create_allowed_domain(domain_data: AllowedDomainCreate):
     """
     Register a new allowed domain for XAA.
 
@@ -41,7 +36,7 @@ async def create_allowed_domain(
     token signatures.
     """
     # Check if domain already exists
-    existing = xaa_service.get_allowed_domain_by_issuer(db, domain_data.domain)
+    existing = xaa_service.get_allowed_domain_by_issuer(domain_data.domain)
     if existing:
         raise HTTPException(
             status_code=400,
@@ -49,7 +44,6 @@ async def create_allowed_domain(
         )
 
     domain = xaa_service.create_allowed_domain(
-        db=db,
         domain=domain_data.domain,
         name=domain_data.name,
         description=domain_data.description,
@@ -68,7 +62,6 @@ async def list_allowed_domains(
     skip: int = 0,
     limit: int = 100,
     include_inactive: bool = False,
-    db: Session = Depends(get_db),
 ):
     """
     List all registered allowed domains.
@@ -76,7 +69,7 @@ async def list_allowed_domains(
     Returns domain information including JWKS cache status.
     """
     domains = xaa_service.list_allowed_domains(
-        db, skip=skip, limit=limit, active_only=not include_inactive
+        skip=skip, limit=limit, active_only=not include_inactive
     )
 
     result = []
@@ -116,12 +109,9 @@ async def list_allowed_domains(
 
 
 @router.get("/xaa/domains/{domain_id}", response_model=AllowedDomainWithStatus)
-async def get_allowed_domain(
-    domain_id: int,
-    db: Session = Depends(get_db),
-):
+async def get_allowed_domain(domain_id: int):
     """Get a specific allowed domain by ID."""
-    domain = xaa_service.get_allowed_domain_by_id(db, domain_id)
+    domain = xaa_service.get_allowed_domain_by_id(domain_id)
     if not domain:
         raise HTTPException(status_code=404, detail="Domain not found")
 
@@ -156,56 +146,46 @@ async def get_allowed_domain(
 
 
 @router.patch("/xaa/domains/{domain_id}", response_model=AllowedDomainResponse)
-async def update_allowed_domain(
-    domain_id: int,
-    domain_data: AllowedDomainUpdate,
-    db: Session = Depends(get_db),
-):
+async def update_allowed_domain(domain_id: int, domain_data: AllowedDomainUpdate):
     """Update an allowed domain."""
-    domain = xaa_service.get_allowed_domain_by_id(db, domain_id)
+    domain = xaa_service.get_allowed_domain_by_id(domain_id)
     if not domain:
         raise HTTPException(status_code=404, detail="Domain not found")
 
     update_data = domain_data.model_dump(exclude_unset=True)
-    domain = xaa_service.update_allowed_domain(db, domain, **update_data)
+    domain = xaa_service.update_allowed_domain(domain, **update_data)
 
     return domain
 
 
 @router.delete("/xaa/domains/{domain_id}", status_code=204)
-async def delete_allowed_domain(
-    domain_id: int,
-    db: Session = Depends(get_db),
-):
+async def delete_allowed_domain(domain_id: int):
     """Delete an allowed domain."""
-    domain = xaa_service.get_allowed_domain_by_id(db, domain_id)
+    domain = xaa_service.get_allowed_domain_by_id(domain_id)
     if not domain:
         raise HTTPException(status_code=404, detail="Domain not found")
 
-    xaa_service.delete_allowed_domain(db, domain)
+    xaa_service.delete_allowed_domain(domain)
     return None
 
 
 @router.post("/xaa/domains/{domain_id}/refresh-jwks", response_model=JWKSRefreshResponse)
-async def refresh_domain_jwks(
-    domain_id: int,
-    db: Session = Depends(get_db),
-):
+async def refresh_domain_jwks(domain_id: int):
     """
     Refresh the JWKS cache for a domain.
 
     This forces a re-fetch of the JWKS from the domain's well-known endpoint.
     """
-    domain = xaa_service.get_allowed_domain_by_id(db, domain_id)
+    domain = xaa_service.get_allowed_domain_by_id(domain_id)
     if not domain:
         raise HTTPException(status_code=404, detail="Domain not found")
 
     # Invalidate current cache
-    jwks_service.invalidate_jwks_cache(db, domain)
+    jwks_service.invalidate_jwks_cache(domain)
 
     # Fetch fresh JWKS
     try:
-        jwks = jwks_service.get_jwks_for_domain_sync(db, domain)
+        jwks = jwks_service.get_jwks_for_domain_sync(domain)
         return JWKSRefreshResponse(
             success=True,
             message=f"JWKS refreshed successfully ({len(jwks.get('keys', []))} keys)",
@@ -232,7 +212,6 @@ async def xaa_token_exchange(
     scope: Optional[str] = Form(default=None),
     client_id: Optional[str] = Form(default=None),
     client_secret: Optional[str] = Form(default=None),
-    db: Session = Depends(get_db),
 ):
     """
     XAA Token Exchange endpoint.
@@ -270,7 +249,7 @@ async def xaa_token_exchange(
             error_description="client_id is required",
         )
 
-    client = oauth_service.get_client_by_client_id(db, client_id)
+    client = oauth_service.get_client_by_client_id(client_id)
     if not client:
         return TokenErrorResponse(
             error="invalid_client",
@@ -283,7 +262,7 @@ async def xaa_token_exchange(
                 error="invalid_client",
                 error_description="Client authentication required",
             )
-        client = oauth_service.verify_client_credentials(db, client_id, client_secret)
+        client = oauth_service.verify_client_credentials(client_id, client_secret)
         if not client:
             return TokenErrorResponse(
                 error="invalid_client",
@@ -292,7 +271,6 @@ async def xaa_token_exchange(
 
     # Perform token exchange
     response, error = xaa_service.exchange_id_jag_token(
-        db=db,
         id_jag_token=subject_token,
         client=client,
         scope=scope,
@@ -309,10 +287,7 @@ async def xaa_token_exchange(
 
 
 @router.post("/xaa/validate", response_model=XAATokenValidationResponse)
-async def validate_id_jag_token(
-    request: XAATokenValidationRequest,
-    db: Session = Depends(get_db),
-):
+async def validate_id_jag_token(request: XAATokenValidationRequest):
     """
     Validate an ID-JAG token without exchanging it.
 
@@ -321,7 +296,6 @@ async def validate_id_jag_token(
     """
     try:
         payload, domain = xaa_service.validate_id_jag_token(
-            db=db,
             token=request.token,
             expected_audience=request.expected_audience,
         )

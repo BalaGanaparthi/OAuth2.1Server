@@ -4,12 +4,8 @@ import json
 from typing import Optional
 from urllib.parse import urlencode
 
-from sqlalchemy.orm import Session
-
 from app.config import get_settings
-from app.models.client import Client
-from app.models.token import AuthorizationCode
-from app.models.user import User
+from app.storage import AuthorizationCode, Client, User, get_storage
 from app.schemas.client import ClientCreate
 from app.schemas.oauth import (
     AuthorizationRequest,
@@ -32,23 +28,25 @@ settings = get_settings()
 # Client Management
 
 
-def get_client_by_client_id(db: Session, client_id: str) -> Optional[Client]:
+def get_client_by_client_id(client_id: str) -> Optional[Client]:
     """Get a client by its client_id."""
-    return db.query(Client).filter(Client.client_id == client_id).first()
+    storage = get_storage()
+    return storage.get_client_by_client_id(client_id)
 
 
-def create_client(db: Session, client_data: ClientCreate) -> tuple[Client, str]:
+def create_client(client_data: ClientCreate) -> tuple[Client, str]:
     """
     Create a new OAuth client.
 
     Returns tuple of (client, client_secret).
     The secret is only returned once at creation time.
     """
+    storage = get_storage()
     client_id = generate_client_id()
     client_secret = generate_client_secret()
     secret_hash = hash_password(client_secret) if client_data.is_confidential else None
 
-    client = Client(
+    client = storage.create_client(
         client_id=client_id,
         client_secret_hash=secret_hash,
         name=client_data.name,
@@ -58,18 +56,13 @@ def create_client(db: Session, client_data: ClientCreate) -> tuple[Client, str]:
         scopes=client_data.scopes or "",
         is_confidential=client_data.is_confidential,
     )
-    db.add(client)
-    db.commit()
-    db.refresh(client)
 
     return client, client_secret
 
 
-def verify_client_credentials(
-    db: Session, client_id: str, client_secret: str
-) -> Optional[Client]:
+def verify_client_credentials(client_id: str, client_secret: str) -> Optional[Client]:
     """Verify client credentials and return the client if valid."""
-    client = get_client_by_client_id(db, client_id)
+    client = get_client_by_client_id(client_id)
     if not client or not client.is_active:
         return None
 
@@ -86,16 +79,17 @@ def verify_client_credentials(
     return client
 
 
-def list_clients(db: Session, skip: int = 0, limit: int = 100) -> list[Client]:
+def list_clients(skip: int = 0, limit: int = 100) -> list[Client]:
     """List all clients with pagination."""
-    return db.query(Client).offset(skip).limit(limit).all()
+    storage = get_storage()
+    return storage.list_clients(skip=skip, limit=limit)
 
 
 # Authorization Code Flow
 
 
 def validate_authorization_request(
-    db: Session, request: AuthorizationRequest
+    request: AuthorizationRequest,
 ) -> tuple[Optional[Client], Optional[str]]:
     """
     Validate an authorization request.
@@ -103,7 +97,7 @@ def validate_authorization_request(
     Returns (client, error_message). If error_message is None, request is valid.
     """
     # Get client
-    client = get_client_by_client_id(db, request.client_id)
+    client = get_client_by_client_id(request.client_id)
     if not client:
         return None, "invalid_client: Client not found"
 
@@ -132,8 +126,7 @@ def validate_authorization_request(
     return client, None
 
 
-def create_authorization_code(
-    db: Session,
+def create_authorization_code_record(
     client: Client,
     user: User,
     redirect_uri: str,
@@ -143,10 +136,11 @@ def create_authorization_code(
     state: Optional[str] = None,
 ) -> AuthorizationCode:
     """Create an authorization code."""
+    storage = get_storage()
     code = generate_authorization_code()
     expires_at = get_expiry_time(minutes=settings.authorization_code_expire_minutes)
 
-    auth_code = AuthorizationCode(
+    return storage.create_auth_code(
         code=code,
         client_id=client.id,
         user_id=user.id,
@@ -157,22 +151,15 @@ def create_authorization_code(
         state=state,
         expires_at=expires_at,
     )
-    db.add(auth_code)
-    db.commit()
-    db.refresh(auth_code)
-
-    return auth_code
 
 
-def get_authorization_code(db: Session, code: str) -> Optional[AuthorizationCode]:
+def get_authorization_code(code: str) -> Optional[AuthorizationCode]:
     """Get an authorization code by its value."""
-    return (
-        db.query(AuthorizationCode).filter(AuthorizationCode.code == code).first()
-    )
+    storage = get_storage()
+    return storage.get_auth_code_by_code(code)
 
 
 def exchange_authorization_code(
-    db: Session,
     code: str,
     client_id: str,
     redirect_uri: str,
@@ -183,27 +170,29 @@ def exchange_authorization_code(
 
     Returns (token_response, error_message).
     """
+    storage = get_storage()
+
     # Get the authorization code
-    auth_code = get_authorization_code(db, code)
+    auth_code = get_authorization_code(code)
     if not auth_code:
         return None, "invalid_grant: Authorization code not found"
 
     # Check if already used
     if auth_code.used:
         # Potential replay attack - revoke all tokens for this code's user
-        token_service.revoke_all_tokens_for_user(db, auth_code.user_id)
+        token_service.revoke_all_tokens_for_user(auth_code.user_id)
         return None, "invalid_grant: Authorization code already used"
 
     # Mark as used immediately to prevent race conditions
-    auth_code.used = True
-    db.commit()
+    storage.mark_auth_code_used(code)
 
     # Check expiration
     if auth_code.is_expired():
         return None, "invalid_grant: Authorization code expired"
 
-    # Verify client
-    if auth_code.client.client_id != client_id:
+    # Get client and verify
+    client = storage.get_client_by_id(auth_code.client_id)
+    if not client or client.client_id != client_id:
         return None, "invalid_grant: Client mismatch"
 
     # Verify redirect URI
@@ -216,14 +205,15 @@ def exchange_authorization_code(
     ):
         return None, "invalid_grant: Invalid code_verifier"
 
+    # Get user
+    user = storage.get_user_by_id(auth_code.user_id)
+    if not user:
+        return None, "invalid_grant: User not found"
+
     # Create tokens
     scopes = auth_code.get_scopes()
-    jwt_token, access_token = token_service.create_access_token(
-        db, auth_code.client, scopes, auth_code.user
-    )
-    refresh_token = token_service.create_refresh_token(
-        db, auth_code.client, auth_code.user, scopes, access_token
-    )
+    jwt_token, access_token = token_service.create_access_token(client, scopes, user)
+    refresh_token = token_service.create_refresh_token(client, user, scopes, access_token)
 
     return TokenResponse(
         access_token=jwt_token,
@@ -237,7 +227,7 @@ def exchange_authorization_code(
 
 
 def client_credentials_grant(
-    db: Session, client: Client, scope: Optional[str] = None
+    client: Client, scope: Optional[str] = None
 ) -> tuple[Optional[TokenResponse], Optional[str]]:
     """
     Process a client credentials grant.
@@ -255,7 +245,7 @@ def client_credentials_grant(
             return None, f"invalid_scope: Scope '{s}' not allowed"
 
     # Create access token (no refresh token for client credentials)
-    jwt_token, _ = token_service.create_access_token(db, client, scopes)
+    jwt_token, _ = token_service.create_access_token(client, scopes)
 
     return TokenResponse(
         access_token=jwt_token,
@@ -268,15 +258,17 @@ def client_credentials_grant(
 
 
 def refresh_token_grant(
-    db: Session, client: Client, refresh_token_value: str, scope: Optional[str] = None
+    client: Client, refresh_token_value: str, scope: Optional[str] = None
 ) -> tuple[Optional[TokenResponse], Optional[str]]:
     """
     Process a refresh token grant.
 
     Returns (token_response, error_message).
     """
+    storage = get_storage()
+
     # Get refresh token
-    refresh_token = token_service.get_refresh_token(db, refresh_token_value)
+    refresh_token = token_service.get_refresh_token(refresh_token_value)
     if not refresh_token:
         return None, "invalid_grant: Refresh token not found"
 
@@ -285,8 +277,14 @@ def refresh_token_grant(
         return None, "invalid_grant: Refresh token expired or revoked"
 
     # Verify client owns this refresh token
-    if refresh_token.client.client_id != client.client_id:
+    token_client = storage.get_client_by_id(refresh_token.client_id)
+    if not token_client or token_client.client_id != client.client_id:
         return None, "invalid_grant: Client mismatch"
+
+    # Get user
+    user = storage.get_user_by_id(refresh_token.user_id)
+    if not user:
+        return None, "invalid_grant: User not found"
 
     # Handle scope downgrade
     original_scopes = refresh_token.get_scopes()
@@ -301,7 +299,7 @@ def refresh_token_grant(
 
     # Rotate refresh token (OAuth 2.1 requirement)
     jwt_token, _, new_refresh_token = token_service.rotate_refresh_token(
-        db, refresh_token, client, refresh_token.user, scopes
+        refresh_token, client, user, scopes
     )
 
     return TokenResponse(
@@ -316,7 +314,6 @@ def refresh_token_grant(
 
 
 def revoke_token(
-    db: Session,
     token: str,
     token_type_hint: Optional[str] = None,
     client: Optional[Client] = None,
@@ -326,17 +323,21 @@ def revoke_token(
 
     This always succeeds (returns nothing) per the spec.
     """
+    storage = get_storage()
+
     # Try as refresh token first
     if token_type_hint != "access_token":
-        refresh_token = token_service.get_refresh_token(db, token)
+        refresh_token = token_service.get_refresh_token(token)
         if refresh_token:
             # Verify client ownership if client provided
             if client and refresh_token.client_id != client.id:
                 return  # Silent failure per RFC 7009
-            token_service.revoke_refresh_token(db, refresh_token)
+            token_service.revoke_refresh_token(refresh_token)
             # Also revoke associated access token
-            if refresh_token.access_token:
-                token_service.revoke_access_token(db, refresh_token.access_token)
+            if refresh_token.access_token_id:
+                access_token = storage.get_access_token_by_id(refresh_token.access_token_id)
+                if access_token:
+                    token_service.revoke_access_token(access_token)
             return
 
     # Try as access token (JWT)
@@ -344,12 +345,12 @@ def revoke_token(
     if payload:
         jti = payload.get("jti")
         if jti:
-            access_token = token_service.get_access_token_by_jti(db, jti)
+            access_token = token_service.get_access_token_by_jti(jti)
             if access_token:
                 # Verify client ownership if client provided
                 if client and access_token.client_id != client.id:
                     return  # Silent failure per RFC 7009
-                token_service.revoke_access_token(db, access_token)
+                token_service.revoke_access_token(access_token)
 
 
 # Helper for building redirect URLs

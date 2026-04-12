@@ -1,18 +1,13 @@
 """OAuth 2.1 endpoints router."""
 
-import base64
-from typing import Annotated, Optional
+from typing import Optional
 
-from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Query, Request
+from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db
-from app.models.client import Client
-from app.models.user import User
 from app.routers.auth import CSRF_COOKIE, SESSION_COOKIE, get_current_user
 from app.schemas.oauth import (
     CodeChallengeMethod,
@@ -43,11 +38,6 @@ def parse_client_credentials(
     return client_id, client_secret
 
 
-ClientCredentials = Annotated[
-    tuple[Optional[str], Optional[str]], Depends(parse_client_credentials)
-]
-
-
 # Authorization Endpoint
 
 
@@ -62,7 +52,6 @@ async def authorize(
     scope: Optional[str] = None,
     state: Optional[str] = None,
     session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE),
-    db: Session = Depends(get_db),
 ):
     """
     OAuth 2.1 Authorization Endpoint.
@@ -95,7 +84,7 @@ async def authorize(
         )
 
     # Validate authorization request
-    client, error = oauth_service.validate_authorization_request(db, auth_request)
+    client, error = oauth_service.validate_authorization_request(auth_request)
     if error:
         if client:
             # Can redirect error back to client
@@ -116,7 +105,7 @@ async def authorize(
             )
 
     # Check if user is logged in
-    current_user = get_current_user(db, session)
+    current_user = get_current_user(session)
     if not current_user:
         # Redirect to login, then back here
         login_url = f"/auth/login?next={request.url}"
@@ -154,7 +143,6 @@ async def authorize_consent(
     csrf_token: str = Form(...),
     stored_csrf: Optional[str] = Cookie(default=None, alias=CSRF_COOKIE),
     session: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE),
-    db: Session = Depends(get_db),
 ):
     """Process authorization consent form."""
     # Verify CSRF
@@ -162,12 +150,12 @@ async def authorize_consent(
         raise HTTPException(status_code=403, detail="Invalid CSRF token")
 
     # Get current user
-    current_user = get_current_user(db, session)
+    current_user = get_current_user(session)
     if not current_user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     # Get client
-    client = oauth_service.get_client_by_client_id(db, client_id)
+    client = oauth_service.get_client_by_client_id(client_id)
     if not client:
         raise HTTPException(status_code=400, detail="Invalid client")
 
@@ -179,8 +167,7 @@ async def authorize_consent(
         return RedirectResponse(error_url, status_code=303)
 
     # Create authorization code
-    auth_code = oauth_service.create_authorization_code(
-        db=db,
+    auth_code = oauth_service.create_authorization_code_record(
         client=client,
         user=current_user,
         redirect_uri=redirect_uri,
@@ -211,7 +198,6 @@ async def token(
     refresh_token: Optional[str] = Form(default=None),
     scope: Optional[str] = Form(default=None),
     credentials: tuple[Optional[str], Optional[str]] = Depends(parse_client_credentials),
-    db: Session = Depends(get_db),
 ):
     """
     OAuth 2.1 Token Endpoint.
@@ -229,22 +215,25 @@ async def token(
             )
 
         # Verify client (optional for public clients)
-        auth_code = oauth_service.get_authorization_code(db, code)
+        auth_code = oauth_service.get_authorization_code(code)
         if not auth_code:
             return TokenErrorResponse(
                 error="invalid_grant",
                 error_description="Authorization code not found",
             )
 
-        client = auth_code.client
-        if client.is_confidential:
+        from app.storage import get_storage
+        storage = get_storage()
+        client = storage.get_client_by_id(auth_code.client_id)
+
+        if client and client.is_confidential:
             if not client_secret:
                 return TokenErrorResponse(
                     error="invalid_client",
                     error_description="Client authentication required",
                 )
             verified_client = oauth_service.verify_client_credentials(
-                db, client_id, client_secret
+                client_id, client_secret
             )
             if not verified_client:
                 return TokenErrorResponse(
@@ -253,7 +242,7 @@ async def token(
                 )
 
         response, error = oauth_service.exchange_authorization_code(
-            db, code, client_id, redirect_uri, code_verifier
+            code, client_id, redirect_uri, code_verifier
         )
         if error:
             return TokenErrorResponse(
@@ -270,14 +259,14 @@ async def token(
                 error_description="Client authentication required",
             )
 
-        client = oauth_service.verify_client_credentials(db, client_id, client_secret)
+        client = oauth_service.verify_client_credentials(client_id, client_secret)
         if not client:
             return TokenErrorResponse(
                 error="invalid_client",
                 error_description="Invalid client credentials",
             )
 
-        response, error = oauth_service.client_credentials_grant(db, client, scope)
+        response, error = oauth_service.client_credentials_grant(client, scope)
         if error:
             return TokenErrorResponse(
                 error=error.split(":")[0].strip(),
@@ -300,7 +289,7 @@ async def token(
             )
 
         # Get client (may or may not require secret)
-        client = oauth_service.get_client_by_client_id(db, client_id)
+        client = oauth_service.get_client_by_client_id(client_id)
         if not client:
             return TokenErrorResponse(
                 error="invalid_client",
@@ -314,7 +303,7 @@ async def token(
                     error_description="Client authentication required",
                 )
             client = oauth_service.verify_client_credentials(
-                db, client_id, client_secret
+                client_id, client_secret
             )
             if not client:
                 return TokenErrorResponse(
@@ -323,7 +312,7 @@ async def token(
                 )
 
         response, error = oauth_service.refresh_token_grant(
-            db, client, refresh_token, scope
+            client, refresh_token, scope
         )
         if error:
             return TokenErrorResponse(
@@ -346,7 +335,6 @@ async def revoke(
     token: str = Form(...),
     token_type_hint: Optional[str] = Form(default=None),
     credentials: tuple[Optional[str], Optional[str]] = Depends(parse_client_credentials),
-    db: Session = Depends(get_db),
 ):
     """
     OAuth 2.1 Token Revocation Endpoint (RFC 7009).
@@ -358,13 +346,11 @@ async def revoke(
 
     if client_id:
         if client_secret:
-            client = oauth_service.verify_client_credentials(
-                db, client_id, client_secret
-            )
+            client = oauth_service.verify_client_credentials(client_id, client_secret)
         else:
-            client = oauth_service.get_client_by_client_id(db, client_id)
+            client = oauth_service.get_client_by_client_id(client_id)
 
-    oauth_service.revoke_token(db, token, token_type_hint, client)
+    oauth_service.revoke_token(token, token_type_hint, client)
     return {}
 
 
@@ -376,7 +362,6 @@ async def introspect(
     token: str = Form(...),
     token_type_hint: Optional[str] = Form(default=None),
     credentials: tuple[Optional[str], Optional[str]] = Depends(parse_client_credentials),
-    db: Session = Depends(get_db),
 ):
     """
     OAuth 2.1 Token Introspection Endpoint (RFC 7662).
@@ -393,7 +378,7 @@ async def introspect(
             headers={"WWW-Authenticate": "Basic"},
         )
 
-    client = oauth_service.verify_client_credentials(db, client_id, client_secret)
+    client = oauth_service.verify_client_credentials(client_id, client_secret)
     if not client:
         raise HTTPException(
             status_code=401,
@@ -401,7 +386,7 @@ async def introspect(
             headers={"WWW-Authenticate": "Basic"},
         )
 
-    result = token_service.introspect_token(db, token, token_type_hint)
+    result = token_service.introspect_token(token, token_type_hint)
     return IntrospectionResponse(**result)
 
 

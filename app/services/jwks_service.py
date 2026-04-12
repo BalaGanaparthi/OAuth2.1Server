@@ -8,9 +8,8 @@ from typing import Any, Optional
 import httpx
 from jose import jwk, jwt
 from jose.exceptions import JWKError, JWTError
-from sqlalchemy.orm import Session
 
-from app.models.allowed_domain import AllowedDomain
+from app.storage import AllowedDomain, get_storage
 
 logger = logging.getLogger(__name__)
 
@@ -143,26 +142,25 @@ def get_cached_jwks(domain: AllowedDomain) -> Optional[dict[str, Any]]:
         return None
 
 
-def update_jwks_cache(db: Session, domain: AllowedDomain, jwks: dict[str, Any]) -> None:
+def update_jwks_cache(domain: AllowedDomain, jwks: dict[str, Any]) -> None:
     """
     Update the JWKS cache for a domain.
 
     Args:
-        db: Database session
         domain: The AllowedDomain to update cache for
         jwks: The JWKS to cache
     """
+    storage = get_storage()
     domain.cached_jwks = json.dumps(jwks)
     domain.jwks_cached_at = get_utc_now()
-    db.commit()
+    storage.update_allowed_domain(domain)
 
 
-async def get_jwks_for_domain(db: Session, domain: AllowedDomain) -> dict[str, Any]:
+async def get_jwks_for_domain(domain: AllowedDomain) -> dict[str, Any]:
     """
     Get JWKS for a domain, using cache if available.
 
     Args:
-        db: Database session
         domain: The AllowedDomain to get JWKS for
 
     Returns:
@@ -183,17 +181,16 @@ async def get_jwks_for_domain(db: Session, domain: AllowedDomain) -> dict[str, A
     jwks = await fetch_jwks(jwks_uri)
 
     # Update cache
-    update_jwks_cache(db, domain, jwks)
+    update_jwks_cache(domain, jwks)
 
     return jwks
 
 
-def get_jwks_for_domain_sync(db: Session, domain: AllowedDomain) -> dict[str, Any]:
+def get_jwks_for_domain_sync(domain: AllowedDomain) -> dict[str, Any]:
     """
     Synchronously get JWKS for a domain, using cache if available.
 
     Args:
-        db: Database session
         domain: The AllowedDomain to get JWKS for
 
     Returns:
@@ -214,7 +211,7 @@ def get_jwks_for_domain_sync(db: Session, domain: AllowedDomain) -> dict[str, An
     jwks = fetch_jwks_sync(jwks_uri)
 
     # Update cache
-    update_jwks_cache(db, domain, jwks)
+    update_jwks_cache(domain, jwks)
 
     return jwks
 
@@ -397,14 +394,14 @@ def validate_id_jag_token(
         raise TokenValidationError(f"Token validation failed: {str(e)}")
 
 
-def invalidate_jwks_cache(db: Session, domain: AllowedDomain) -> None:
+def invalidate_jwks_cache(domain: AllowedDomain) -> None:
     """
     Invalidate the JWKS cache for a domain.
 
     Args:
-        db: Database session
         domain: The AllowedDomain to invalidate cache for
     """
+    storage = get_storage()
     domain.cached_jwks = None
     domain.jwks_cached_at = None
-    db.commit()
+    storage.update_allowed_domain(domain)
