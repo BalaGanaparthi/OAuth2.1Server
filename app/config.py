@@ -22,8 +22,8 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "RS256"
 
     # JWT Keys - can be paths or base64-encoded values (for Railway/cloud deployment)
-    jwt_private_key_path: Path = Path("./keys/private.pem")
-    jwt_public_key_path: Path = Path("./keys/public.pem")
+    jwt_private_key_path: Path = Path("/app/keys/private.pem")
+    jwt_public_key_path: Path = Path("/app/keys/public.pem")
 
     # Base64-encoded keys (alternative to file paths, for cloud deployment)
     jwt_private_key_b64: Optional[str] = None
