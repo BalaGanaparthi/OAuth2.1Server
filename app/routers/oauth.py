@@ -13,6 +13,7 @@ from app.schemas.oauth import (
     CodeChallengeMethod,
     GrantType,
     IntrospectionResponse,
+    JWKSResponse,
     ResponseType,
     ServerMetadata,
     TokenErrorResponse,
@@ -406,6 +407,7 @@ async def server_metadata():
         issuer=settings.issuer,
         authorization_endpoint=f"{settings.issuer}/authorize",
         token_endpoint=f"{settings.issuer}/token",
+        jwks_uri=f"{settings.issuer}/.well-known/jwks.json",
         revocation_endpoint=f"{settings.issuer}/revoke",
         revocation_endpoint_auth_methods_supported=["client_secret_basic", "client_secret_post"],
         introspection_endpoint=f"{settings.issuer}/introspect",
@@ -414,3 +416,53 @@ async def server_metadata():
         response_types_supported=["code"],
         code_challenge_methods_supported=["S256"],
     )
+
+
+@router.get("/.well-known/jwks.json", response_model=JWKSResponse)
+async def jwks():
+    """
+    JSON Web Key Set (JWKS) endpoint.
+
+    Returns the public key(s) used for signing JWTs, in JWK format.
+    Clients use this to verify token signatures.
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.backends import default_backend
+    import base64
+    import hashlib
+
+    # Load the public key
+    public_key_pem = settings.public_key
+    public_key = serialization.load_pem_public_key(
+        public_key_pem.encode(), backend=default_backend()
+    )
+
+    # Get the RSA public numbers
+    public_numbers = public_key.public_numbers()
+
+    # Convert to bytes and base64url encode
+    def int_to_base64url(n: int, length: int = None) -> str:
+        """Convert integer to base64url-encoded string."""
+        if length is None:
+            length = (n.bit_length() + 7) // 8
+        data = n.to_bytes(length, byteorder="big")
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    # Calculate key size in bytes
+    key_size = (public_numbers.n.bit_length() + 7) // 8
+
+    # Create key ID from public key hash
+    n_bytes = public_numbers.n.to_bytes(key_size, byteorder="big")
+    kid = base64.urlsafe_b64encode(hashlib.sha256(n_bytes).digest()[:8]).rstrip(b"=").decode("ascii")
+
+    jwk = {
+        "kty": "RSA",
+        "use": "sig",
+        "alg": "RS256",
+        "kid": kid,
+        "n": int_to_base64url(public_numbers.n, key_size),
+        "e": int_to_base64url(public_numbers.e),
+    }
+
+    return JWKSResponse(keys=[jwk])

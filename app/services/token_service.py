@@ -1,8 +1,13 @@
 """Token service for JWT generation and validation."""
 
+import base64
+import hashlib
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Optional
 
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import serialization
 from jose import JWTError, jwt
 
 from app.config import get_settings
@@ -15,6 +20,19 @@ from app.utils.security import (
 )
 
 settings = get_settings()
+
+
+@lru_cache
+def get_key_id() -> str:
+    """Get the key ID (kid) for the current signing key."""
+    public_key_pem = settings.public_key
+    public_key = serialization.load_pem_public_key(
+        public_key_pem.encode(), backend=default_backend()
+    )
+    public_numbers = public_key.public_numbers()
+    key_size = (public_numbers.n.bit_length() + 7) // 8
+    n_bytes = public_numbers.n.to_bytes(key_size, byteorder="big")
+    return base64.urlsafe_b64encode(hashlib.sha256(n_bytes).digest()[:8]).rstrip(b"=").decode("ascii")
 
 
 def create_access_token(
@@ -46,11 +64,12 @@ def create_access_token(
     if user:
         payload["username"] = user.username
 
-    # Sign with private key
+    # Sign with private key (include kid in header for JWKS lookup)
     jwt_token = jwt.encode(
         payload,
         settings.private_key,
         algorithm=settings.jwt_algorithm,
+        headers={"kid": get_key_id()},
     )
 
     # Store token metadata for revocation/introspection
@@ -121,11 +140,12 @@ def create_xaa_access_token(
         "id_jag_iss": id_jag_iss,  # Original ID-JAG issuer for audit
     }
 
-    # Sign with private key
+    # Sign with private key (include kid in header for JWKS lookup)
     jwt_token = jwt.encode(
         payload,
         settings.private_key,
         algorithm=settings.jwt_algorithm,
+        headers={"kid": get_key_id()},
     )
 
     # Store token metadata for revocation/introspection

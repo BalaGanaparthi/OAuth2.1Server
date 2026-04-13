@@ -168,6 +168,7 @@ class ServerMetadata(BaseModel):
     issuer: str
     authorization_endpoint: str
     token_endpoint: str
+    jwks_uri: str
     token_endpoint_auth_methods_supported: list[str] = ["client_secret_basic", "client_secret_post"]
     revocation_endpoint: Optional[str] = None
     revocation_endpoint_auth_methods_supported: Optional[list[str]] = None
@@ -177,3 +178,9 @@ class ServerMetadata(BaseModel):
     response_types_supported: list[str] = ["code"]
     scopes_supported: Optional[list[str]] = None
     code_challenge_methods_supported: list[str] = ["S256"]
+
+
+class JWKSResponse(BaseModel):
+    """JSON Web Key Set response."""
+
+    keys: list[dict]
