@@ -107,14 +107,7 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD curl --fail http://localhost:8000/health || exit 1
 
-# Entrypoint for initialization
+# Entrypoint for initialization (handles key generation and starts gunicorn)
 ENTRYPOINT ["docker-entrypoint.sh"]
 
-# Default command - use gunicorn with uvicorn workers for production
-CMD ["gunicorn", "app.main:app", \
-     "--bind", "0.0.0.0:8000", \
-     "--workers", "2", \
-     "--worker-class", "uvicorn.workers.UvicornWorker", \
-     "--access-logfile", "-", \
-     "--error-logfile", "-", \
-     "--capture-output"]
+# No CMD - entrypoint handles starting gunicorn with PORT env var

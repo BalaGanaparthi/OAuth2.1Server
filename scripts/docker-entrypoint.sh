@@ -92,8 +92,20 @@ main() {
 
     log_info "Initialization complete, starting server..."
 
-    # Execute the main command
-    exec "$@"
+    # If no arguments provided, start gunicorn with PORT from environment
+    if [ $# -eq 0 ]; then
+        local port="${PORT:-8000}"
+        log_info "Starting gunicorn on port $port"
+        exec gunicorn app.main:app \
+            --bind "0.0.0.0:$port" \
+            --workers 2 \
+            --worker-class uvicorn.workers.UvicornWorker \
+            --access-logfile - \
+            --error-logfile -
+    else
+        # Execute the provided command
+        exec "$@"
+    fi
 }
 
 # Run main function with all arguments
